@@ -1,0 +1,34 @@
+LexOS Kiosk Edition License
+Copyright (C) 2026 Tomás Perez Gorojovsky
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+---
+
+SPECIAL EXCEPTION FOR CARTRIDGE AND RING 3 USER-SPACE PAYLOADS:
+
+As a special exception to the GNU General Public License version 3 ("GPLv3"), 
+the copyright holders of LexOS grant you permission to run, link, and execute 
+isolated applications, AI models, and software payloads ("Cartridges") within 
+the LexOS user-space (Ring 3) without requiring those Cartridges to be licensed 
+under the GPLv3.
+
+Because Cartridges operate in strict isolation over an immutable Layer 0 and 
+communicate solely via Inter-Process Communication (IPC) or network sockets, 
+they are explicitly defined as independent works. You are free to package, 
+distribute, and execute proprietary, closed-source, or commercial Cartridges 
+on top of LexOS without triggering the viral "copyleft" conditions of the GPLv3.
+
+Modifications to the underlying Kiosk orchestrator (PID 1), boot sequence, 
+and core system scripts remain bound by the standard GPLv3 terms.
