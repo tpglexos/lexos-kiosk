@@ -47,3 +47,22 @@ For instance, the repository contains hot-patch scripts like `update_usb_keys_an
 3. Unmounting the partition.
 
 This process takes seconds and allows rapid iteration of UI elements or network configurations.
+
+## 4. Customizing the Default Kiosk App (Direct Boot)
+
+If you don't want to use the default LexOS Dashboard and prefer the Kiosk to boot directly into your own web application (e.g., an internal POS system or an AI web frontend), you can change the default startup URL.
+
+To do this permanently before compiling:
+1. Open `builder/build_usb_image.sh` in your editor.
+2. Search for the `rc.xml` / `autostart` injection block (around line 348).
+3. Find the line that launches Chrome:
+   ```bash
+   google-chrome-stable --kiosk --no-first-run --no-sandbox "file:///opt/lexicon/lexos_dashboard.html"
+   ```
+4. Replace `"file:///opt/lexicon/lexos_dashboard.html"` with your desired URL:
+   ```bash
+   google-chrome-stable --kiosk --no-first-run --no-sandbox "https://my-custom-app.local"
+   ```
+5. Rebuild the image.
+
+Alternatively, if the USB is already flashed, you can use the `update_usb_keys_and_network_fix.sh` hot-patch script to edit `/etc/xdg/openbox/autostart` directly inside the USB without rebuilding.
