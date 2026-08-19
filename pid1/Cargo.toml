@@ -1,0 +1,17 @@
+[package]
+name = "kiosk_pid1"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "kiosk_pid1"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true

@@ -1,0 +1,19 @@
+# Build artifacts and large files
+build/
+*.img
+*.qcow2
+*.iso
+*.sqfs
+*.squashfs
+
+# Rust Cargo output
+pid1/target/
+
+# Logs
+*.log
+efem_cell_latest.log
+
+# Temporary and backup files
+*~
+*.swp
+/tmp/
