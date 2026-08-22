@@ -17,3 +17,14 @@ efem_cell_latest.log
 *~
 *.swp
 /tmp/
+
+# Ignore build artifacts and OS images
+build/
+*.img
+*.sqfs
+*.cpio.gz
+*.qcow2
+
+# Open Core proprietary exclusions
+builder/wasm_desktop_cartridge/
+

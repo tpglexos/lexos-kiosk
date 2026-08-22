@@ -443,7 +443,18 @@ def capture_loop(shm: mmap.mmap):
     print(f"[EFEMÉRIDES] Iniciando loop de captura a {TARGET_FPS} FPS...", flush=True)
 
     with mss.mss(display=DISPLAY) as sct:
-        monitor = {"top": 0, "left": 0, "width": WIDTH, "height": HEIGHT}
+        # Determine actual available size to prevent grab errors
+        try:
+            mon_info = sct.monitors[0] if len(sct.monitors) > 0 else {"width": 1024, "height": 768}
+            act_w = mon_info.get("width", 1024)
+            act_h = mon_info.get("height", 768)
+        except Exception:
+            act_w, act_h = 1024, 768
+            
+        grab_w = min(WIDTH, act_w)
+        grab_h = min(HEIGHT, act_h)
+        monitor = {"top": 0, "left": 0, "width": grab_w, "height": grab_h}
+        print(f"[EFEMÉRIDES] Screen detected: {act_w}x{act_h}. Grabbing {grab_w}x{grab_h} into {WIDTH}x{HEIGHT} SHM.", flush=True)
 
         while True:
             t0 = time.monotonic()
@@ -451,12 +462,20 @@ def capture_loop(shm: mmap.mmap):
                 screenshot = sct.grab(monitor)
                 raw = bytes(screenshot.raw)
 
-                if len(raw) >= SHM_SIZE:
-                    shm[:SHM_SIZE] = raw[:SHM_SIZE]
-                elif len(raw) > 0:
-                    shm[:len(raw)] = raw
-                    # No rellenamos el resto con 0s cada frame para no matar el performance,
-                    # la pantalla probablemente nunca encoja dinámicamente.
+                if grab_w == WIDTH and grab_h == HEIGHT:
+                    # Fast path (Exact match)
+                    if len(raw) >= SHM_SIZE:
+                        shm[:SHM_SIZE] = raw[:SHM_SIZE]
+                    elif len(raw) > 0:
+                        shm[:len(raw)] = raw
+                else:
+                    # Stride-aware line-by-line copy
+                    src_stride = grab_w * 4
+                    dst_stride = WIDTH * 4
+                    for y in range(grab_h):
+                        shm.seek(y * dst_stride)
+                        src_offset = y * src_stride
+                        shm.write(raw[src_offset : src_offset + src_stride])
 
                 frame_count += 1
                 now = time.monotonic()

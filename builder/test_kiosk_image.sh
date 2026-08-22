@@ -66,10 +66,11 @@ qemu-system-x86_64 \
     $KVM_FLAGS \
     -bios "$OVMF_PATH" \
     -drive file="$OVERLAY",format=qcow2,if=virtio,index=0 \
-    -nographic \
+    -vga std -display vnc=:1 \
     -serial mon:stdio \
     -netdev user,id=n0,hostfwd=tcp::18080-:80,hostfwd=tcp::5910-:5900 \
     -device virtio-net-pci,netdev=n0 \
+    -device virtio-tablet-pci \
     -no-reboot \
     2>&1 || true
 

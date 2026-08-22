@@ -16,11 +16,26 @@ use std::ffi::CString;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
+use std::io::{Read, Seek, SeekFrom};
+use std::fs::File;
 
 fn log(msg: &str) {
     // Write to serial console and kernel log directly
     let _ = std::fs::write("/dev/kmsg", format!("[KioskPID1] {}\n", msg));
     eprintln!("[KioskPID1] {}", msg);
+}
+
+fn is_ext4(device: &str) -> bool {
+    if let Ok(mut f) = File::open(device) {
+        if f.seek(SeekFrom::Start(1080)).is_ok() {
+            let mut magic = [0u8; 2];
+            if f.read_exact(&mut magic).is_ok() {
+                // 0xEF53 in little endian is [0x53, 0xEF]
+                return magic == [0x53, 0xEF];
+            }
+        }
+    }
+    false
 }
 
 fn try_mkdir(path: &str) {
@@ -95,7 +110,7 @@ fn mount_virtfs() {
 fn load_modules() {
     log("Loading core kernel modules...");
     let core_modules = [
-        "overlay", "ext4", "vfat", "loop", 
+        "overlay", "ext4", "vfat", "loop", "squashfs",
         "nvme", "nvme_core", "xhci_pci", "ehci_pci",
         "usbhid", "hid_generic", "evdev"
     ];
@@ -156,25 +171,34 @@ fn load_modules() {
 fn mount_sovereign_root() -> bool {
     try_mkdir("/mnt/sovereign");
 
-    let candidates = [
-        "/dev/sda2", "/dev/sdb2", "/dev/sdc2", "/dev/sdd2", // SATA / USB
-        "/dev/vda2", "/dev/vdb2",                           // QEMU VirtIO
-        "/dev/nvme0n1p2", "/dev/nvme1n1p2",                 // NVMe
-        "/dev/mmcblk0p2", "/dev/mmcblk1p2",                 // SD / eMMC
-    ];
+    let mut candidates = Vec::new();
+    for i in 1..=9 {
+        candidates.push(format!("/dev/sda{}", i));
+        candidates.push(format!("/dev/sdb{}", i));
+        candidates.push(format!("/dev/sdc{}", i));
+        candidates.push(format!("/dev/sdd{}", i));
+        candidates.push(format!("/dev/vda{}", i));
+        candidates.push(format!("/dev/vdb{}", i));
+        candidates.push(format!("/dev/nvme0n1p{}", i));
+        candidates.push(format!("/dev/nvme1n1p{}", i));
+        candidates.push(format!("/dev/mmcblk0p{}", i));
+    }
 
     log("Probing Sovereign Root partition (Hardware Polling Mode)...");
     let max_retries = 30; // 30 * 500ms = 15s
 
     let mut found_any_dev = false;
     for attempt in 1..=max_retries {
-        for &part in candidates.iter() {
+        for part in candidates.iter() {
             if !Path::new(part).exists() { 
                 continue; 
             }
             if !found_any_dev {
                 log(&format!("At least one block device found in /dev! Example: {}", part));
                 found_any_dev = true;
+            }
+            if !is_ext4(part) {
+                continue;
             }
             if mount_fs(part, "/mnt/sovereign", "ext4", 0, None) {
                 if Path::new("/mnt/sovereign/.kiosk_sovereign_root").exists() {
@@ -204,45 +228,95 @@ fn mount_sovereign_root() -> bool {
     false
 }
 
-/// Mount Kiosk Cell (P3) in READ-ONLY mode, then layer OverlayFS on top.
+/// Mount Cartridge Storage (P3) in READ-ONLY mode, loop-mount the efemerides.sqfs cartridge,
+/// then layer OverlayFS on top.
 /// Result: /mnt/kiosk_cell — writable view backed entirely by RAM.
 /// The physical P3 partition is NEVER written to.
 fn mount_kiosk_cell_with_overlayfs() -> bool {
-    // --- Step A: Mount P3 Read-Only ---
-    try_mkdir("/mnt/kiosk_lower");
+    // --- Step A: Mount Cartridge Storage (P3) ---
+    try_mkdir("/mnt/cartridge_storage");
 
-    let candidates = [
-        "/dev/sda3", "/dev/sdb3", "/dev/sdc3", "/dev/sdd3",
-        "/dev/vda3", "/dev/vdb3",
-        "/dev/nvme0n1p4", "/dev/nvme1n1p4", // NVMe fallback: still P4 for Kingston
-        "/dev/mmcblk0p3", "/dev/mmcblk1p3",
-    ];
+    let mut candidates = Vec::new();
+    for i in 1..=9 {
+        candidates.push(format!("/dev/sda{}", i));
+        candidates.push(format!("/dev/sdb{}", i));
+        candidates.push(format!("/dev/sdc{}", i));
+        candidates.push(format!("/dev/sdd{}", i));
+        candidates.push(format!("/dev/vda{}", i));
+        candidates.push(format!("/dev/vdb{}", i));
+        candidates.push(format!("/dev/nvme0n1p{}", i));
+        candidates.push(format!("/dev/nvme1n1p{}", i));
+        candidates.push(format!("/dev/mmcblk0p{}", i));
+    }
 
     let mut cell_part = String::new();
-    let max_retries = 30; // 30 * 500ms = 15s
-
-    log("Probing Kiosk Cell partition (Hardware Polling Mode)...");
-
-    for attempt in 1..=max_retries {
-        for &part in candidates.iter() {
-            if !Path::new(part).exists() { continue; }
-            // MS_RDONLY = 1
-            if mount_fs(part, "/mnt/kiosk_lower", "ext4", libc::MS_RDONLY as u64, None) {
-                if Path::new("/mnt/kiosk_lower/opt/lexicon/start_efem_cell.sh").exists() {
-                    log(&format!("Kiosk Cell found on {} (Attempt {}/{})", part, attempt, max_retries));
-                    pstore(&format!("kiosk_cell={}", part));
-                    cell_part = part.to_string();
-                    break;
-                }
-                umount("/mnt/kiosk_lower");
-            }
+    
+    // NEW LOGIC: Check if Cartridge is inside Sovereign Root to avoid EXT4 RO/RW block conflicts
+    if Path::new("/mnt/sovereign/efemerides.sqfs").exists() {
+        log("Cartridge Storage found inside Sovereign Root! Using bind mount...");
+        if mount_fs("/mnt/sovereign", "/mnt/cartridge_storage", "", libc::MS_BIND as u64, None) {
+            pstore("cartridge_storage=BIND_SOVEREIGN");
+            cell_part = "/mnt/sovereign".to_string();
+        } else {
+            log("CRITICAL: Failed to bind-mount Sovereign Root to Cartridge Storage!");
         }
-        if !cell_part.is_empty() { break; }
-        thread::sleep(Duration::from_millis(500));
+    } else {
+        let max_retries = 30; // 30 * 500ms = 15s
+        log("Probing Cartridge Storage partition (Hardware Polling Mode)...");
+
+        for attempt in 1..=max_retries {
+            for part in candidates.iter() {
+                if !Path::new(part).exists() { continue; }
+                if !is_ext4(part) { continue; }
+                // MS_RDONLY = 1
+                if mount_fs(part, "/mnt/cartridge_storage", "ext4", libc::MS_RDONLY as u64, None) {
+                    if Path::new("/mnt/cartridge_storage/efemerides.sqfs").exists() {
+                        log(&format!("Cartridge Storage found on {} (Attempt {}/{})", part, attempt, max_retries));
+                        pstore(&format!("cartridge_storage={}", part));
+                        cell_part = part.to_string();
+                        break;
+                    } else {
+                        log(&format!("CRITICAL: Mounted P3 successfully, but efemerides.sqfs is MISSING! Is the image corrupted? Unmounting..."));
+                    }
+                    umount("/mnt/cartridge_storage");
+                }
+            }
+            if !cell_part.is_empty() { break; }
+            thread::sleep(Duration::from_millis(500));
+        }
     }
 
     if cell_part.is_empty() {
-        log("CRITICAL: Hardware timeout. No Kiosk Cell partition found after 15 seconds!");
+        log("CRITICAL: Hardware timeout. No Cartridge Storage containing efemerides.sqfs found after 15 seconds!");
+        return false;
+    }
+
+    // --- Step A.2: Loop-mount the Cartridge ---
+    try_mkdir("/mnt/kiosk_lower");
+    
+    // Validate sqfs file exists and is not empty before looping
+    let sqfs_meta = std::fs::metadata("/mnt/cartridge_storage/efemerides.sqfs");
+    if sqfs_meta.is_err() || sqfs_meta.unwrap().len() == 0 {
+        log("CRITICAL: efemerides.sqfs is missing or 0 bytes after Cartridge selection!");
+        return false;
+    }
+
+    log("Loop-mounting efemerides.sqfs...");
+    let loop_out = std::process::Command::new("/bin/mount")
+        .arg("-t").arg("squashfs")
+        .arg("-o").arg("loop,ro")
+        .arg("/mnt/cartridge_storage/efemerides.sqfs")
+        .arg("/mnt/kiosk_lower")
+        .output();
+        
+    if let Ok(o) = loop_out {
+        if !o.status.success() {
+            let err = String::from_utf8_lossy(&o.stderr);
+            log(&format!("CRITICAL: Loop mount failed: {}", err));
+            return false;
+        }
+    } else {
+        log("CRITICAL: Failed to execute /bin/mount for loop device.");
         return false;
     }
 
@@ -258,16 +332,44 @@ fn mount_kiosk_cell_with_overlayfs() -> bool {
     let _ = std::fs::create_dir_all("/mnt/kiosk_ram/work");
 
     // --- Step C: Mount OverlayFS ---
-    try_mkdir("/mnt/kiosk_cell");
+    let mut lowerdirs = String::from("/mnt/kiosk_lower");
 
-    let overlay_opts = "lowerdir=/mnt/kiosk_lower,upperdir=/mnt/kiosk_ram/upper,workdir=/mnt/kiosk_ram/work";
+    // --- CARTUCHOS DE BOOT (Hardware & Core) ---
+    // Cartuchos de aplicaciones (Bunker, Demoscene) NO se cargan en PID1,
+    // se dejan en /mnt/cartridge_storage para carga en tiempo de ejecución.
+    let boot_cartridges = ["expansion-drivers.sqfs", "wasm_desktop.sqfs"];
+    
+    for ext in boot_cartridges {
+        let cart_path = format!("/mnt/cartridge_storage/{}", ext);
+        if std::path::Path::new(&cart_path).exists() {
+            let mnt_dir = format!("/mnt/kiosk_{}", ext.replace(".sqfs", ""));
+            try_mkdir(&mnt_dir);
+            log(&format!("GROG: Auto-inyectando cartucho CORE {}...", ext));
+            let exp_out = std::process::Command::new("/bin/mount")
+                .arg("-t").arg("squashfs")
+                .arg("-o").arg("loop,ro")
+                .arg(&cart_path)
+                .arg(&mnt_dir)
+                .output();
+            if let Ok(o) = exp_out {
+                if o.status.success() {
+                    lowerdirs = format!("{}:{}", mnt_dir, lowerdirs);
+                    log(&format!("GROG: {} inyectado correctamente en OverlayFS", ext));
+                } else {
+                    log(&format!("GROG ERROR: Fallo al montar {}", ext));
+                }
+            }
+        }
+    }
 
-    if !mount_fs("overlay", "/mnt/kiosk_cell", "overlay", 0, Some(overlay_opts)) {
+    let overlay_opts = format!("lowerdir={},upperdir=/mnt/kiosk_ram/upper,workdir=/mnt/kiosk_ram/work", lowerdirs);
+
+    if !mount_fs("overlay", "/mnt/kiosk_cell", "overlay", 0, Some(&overlay_opts)) {
         log("CRITICAL: OverlayFS mount failed! Check if 'overlay' kernel module is loaded.");
         return false;
     }
 
-    log("OverlayFS active: P3 (read-only) + RAM (upper). Pendrive is IMMUTABLE.");
+    log("OverlayFS active: efemerides.sqfs (read-only) + RAM (upper). Pendrive is IMMUTABLE.");
     pstore("overlayfs=active");
     true
 }
@@ -299,6 +401,24 @@ fn write_hosts(cell: &str) {
 }
 
 fn main() {
+    // ── KioskPID1 Panic Handler ──
+    // Because Cargo.toml defines `panic = "abort"`, a panic here will crash the kernel.
+    // We trap it first to dump the stack trace to dmesg/console before the hard abort.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = match info.payload().downcast_ref::<&'static str>() {
+            Some(s) => *s,
+            None => match info.payload().downcast_ref::<String>() {
+                Some(s) => &s[..],
+                None => "Box<dyn Any>",
+            },
+        };
+        let location = info.location().unwrap_or_else(|| std::panic::Location::caller());
+        eprintln!("\n\n[KioskPID1] FATAL PANIC: '{}' at {}", msg, location);
+        eprintln!("[KioskPID1] System halted. Restarting kernel in 10 seconds...");
+        log(&format!("FATAL PANIC: '{}' at {}", msg, location));
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }));
+
     // ---------- 1. Virtual Filesystems ----------
     mount_virtfs();
     let splash = r#"
@@ -383,7 +503,8 @@ fn main() {
         libc::execve(bash_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
 
         // If execve returns, something went wrong
-        log("CRITICAL: execve() failed! Kiosk init script not found?");
+        let err = std::io::Error::last_os_error();
+        log(&format!("CRITICAL: execve() failed with OS Error: {}", err));
         loop { std::thread::sleep(std::time::Duration::from_secs(5)); }
     }
 }

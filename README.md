@@ -1,51 +1,82 @@
-# LexOS Kiosk Edition 🛡️
+# Sovereign Kiosk OS
 
-**Created by Tomás Perez Gorojovsky**
+A highly modular, bare-metal kiosk operating system built on a custom OverlayFS architecture. 
 
-A hyper-lightweight, Bare-Metal provisioning framework designed to deploy isolated, headless web environments directly from a custom `initramfs`, entirely bypassing the overhead of traditional desktop Linux distributions.
+Sovereign Kiosk OS is designed to be lightweight, hardware-agnostic, and lightning fast. It separates the core OS (the Kiosk Cell) from hardware drivers, allowing the system to boot universally while injecting necessary hardware support dynamically at boot time via "Cartridges" (`.sqfs` files).
 
-LexOS is explicitly built as a **Sovereign Environment** for high-performance Artificial Intelligence execution (via isolated _Cartridges_) and zero-wear Kiosk deployments.
+## Architecture: The Cartridge System
 
-> [!WARNING]
-> **Data Loss Warning**: The installation script (`build_usb_image.sh`) performs destructive operations at the block level (`/dev/sdX`). Flashing the LexOS image will **permanently erase** all data on the target drive. Verify your target device carefully before executing the builder.
+Unlike traditional monolithic Linux distributions, LexOS Kiosk uses a layered OverlayFS architecture:
+- **`efemerides.sqfs` (CORE):** The immutable base operating system. It contains the bare minimum to boot and run the Kiosk GUI (Chromium, basic X11/Openbox). It is completely hardware-agnostic.
+- **Hardware Cartridges (e.g. `expansion-drivers.sqfs`):** Optional SquashFS containers that hold specific kernel modules and firmware (Wi-Fi, Bluetooth, proprietary GPU drivers). 
 
-## ⚠️ The Problem: OS Bloat in Edge Systems
-Deploying POS systems, digital signage, or Edge AI nodes usually involves installing a full OS (like Debian or Ubuntu), stripping it down, and fighting with Window Managers (Wayland/X11). This approach consumes unnecessary CPU/RAM, increases the attack surface, degrades SSD lifespans through constant logging, and introduces unpredictable latencies.
+At boot time, our custom Rust-based `PID 1` orchestrator scans the storage partition. However, it **strictly autoloads** only the core hardware modules (like `expansion-drivers.sqfs`) into the `lowerdir` of the OS stack. 
 
-## 💡 The Solution: Bare-Metal Orchestration
-**LexOS** acts as its own PID 1 orchestrator written in safe Rust (`kiosk_pid1`). 
+All other application cartridges (like `bunker.sqfs` or `demoscene.sqfs`) are intentionally left unmounted during boot. They remain safely inside the storage partition (`/mnt/cartridge_storage/`) so that the Kiosk Cell (or Lexicon Asset Indexer) can discover and mount them dynamically at runtime, *exactly when you open the app*.
 
-It boots a clean Linux kernel, detects physical hardware via `sysfs`, and provisions a **SquashFS Immutable Cell** layered under an **OverlayFS `tmpfs`** (RAM). This guarantees that the underlying physical storage never suffers write-wear, while providing a fully isolated graphical environment (Openbox + Chromium) running under raw Xorg acceleration.
+This dual-tier system ensures that the core OS remains pristine, boot times remain lightning fast, and hardware drivers never pollute the base image, while keeping user applications completely modular.
 
-## 🏗️ Core Architecture Highlights
+---
 
-* **Immutable OverlayFS:** The Kiosk OS boots into RAM. Every reboot provides a pristine, mathematically identical environment. Physical drives are never worn out by logs or caches.
-* **Rust Bare-Metal PID 1:** Bypasses `systemd` and `sysvinit`. A bespoke 400-line Rust binary handles hardware discovery, kernel module probing, and cell lifecycle.
-* **Cartridge Sandboxing (Ring 3 Isolation):** AI models, business logic, and heavy computing engines are packaged into `.sqfs` Cartridges that communicate with the Kiosk frontend via high-speed IPC (Sockets & `/dev/shm`).
+## Deployment & Installation
 
-> [!NOTE]
-> For an in-depth explanation of the boot sequence, hardware probing, and the 7-partition layout, refer to the [ARCHITECTURE GUIDE](docs/ARCHITECTURE.md).
+### Option 1: The Casual User (USB Plug & Play)
+If you just want to run the Kiosk on a machine without configuring partitions:
+1. Download or build the full `lexos_kiosk_edition.img`.
+2. Flash the image to a USB drive using Rufus, BalenaEtcher, or `dd`.
+3. Boot from the USB. The image contains both the Core and the Expansion Drivers pre-packaged.
 
-## 🚀 Quick Start & Installation
+### Option 2: The Developer (Baremetal / NVMe)
+For developers deploying LexOS directly to an NVMe or SATA drive, you don't need to overwrite your entire disk. You can deploy the specific modules you need to your existing partitions.
 
-LexOS does not use traditional installers. It builds itself on-the-fly using the host machine's kernel (`$(uname -r)`), generating an `initramfs` and a customized SquashFS filesystem.
+**1. Modular Building**
+The build script (`builder/build_usb_image.sh`) supports partial compilation flags to save hours of development time:
 
-1. Ensure you are running an Ubuntu-based host environment.
-2. Clone this repository.
-3. Review the [BUILD GUIDE](docs/BUILD_GUIDE.md) to understand dependencies.
-4. Execute the builder targeting your empty USB drive (e.g., `/dev/sdc`):
-   ```bash
-   sudo ./builder/build_usb_image.sh
-   ```
+* `sudo bash builder/build_usb_image.sh --core-only`
+  * Builds ONLY the base `efemerides.sqfs`. Skips heavy driver packaging.
+* `sudo bash builder/build_usb_image.sh --drivers-only`
+  * Packages your host system's kernel modules into `expansion-drivers.sqfs`.
+* `sudo bash builder/build_usb_image.sh --pid1-only`
+  * Rapidly recompiles the Rust `PID 1` orchestrator and updates the `initramfs` in seconds.
 
-## ⚖️ Licensing & Intellectual Property
+**2. Manual NVMe Deployment**
+Once built, you can copy the specific artifacts to your baremetal partitions:
 
-LexOS is built with a dual-philosophy regarding Open Source and Commercial sovereignty.
+```bash
+# Update the Boot partition (P2 or ESP)
+sudo cp build/vmlinuz-kiosk /mnt/boot_partition/
+sudo cp build/initramfs-kiosk.img /mnt/boot_partition/
 
-> [!IMPORTANT]
-> **Licensing Exception (Cartridge Ring 3 Isolation)**
-> The foundational Layer 0 components of LexOS (the `kiosk_pid1` orchestrator, the boot sequence, and the builder scripts) are licensed under **GPLv3**.
-> 
-> However, because LexOS enforces strict process isolation (Ring 3), any **Cartridges** (`.sqfs` payloads), AI Models, or user-space applications executed within the Kiosk Cell are **explicitly exempt** from the viral nature of the GPLv3. 
-> 
-> Developers and enterprises are fully permitted to run proprietary, commercial, or closed-source software inside LexOS Cartridges without any obligation to disclose their source code.
+# Update the Sovereign Root (Cartridge Storage)
+sudo cp build/efemerides.sqfs /mnt/sovereign_root/
+sudo cp build/expansion-drivers.sqfs /mnt/sovereign_root/
+```
+
+When you boot the NVMe, the GROG Menu will detect your `.sqfs` files automatically.
+
+## Creating Custom Application Cartridges
+
+Developers can easily package their own software (like a 3D engine, game, or specialized tools) into a Runtime Cartridge.
+
+**1. Package your application:**
+Simply use `mksquashfs` on your application folder to compress it into a read-only cartridge.
+```bash
+mksquashfs /path/to/my_app/ my_app.sqfs -comp zstd
+```
+
+**2. Deploy to Kiosk:**
+Copy `my_app.sqfs` to the Sovereign Root partition (`/mnt/cartridge_storage/`).
+
+**3. Runtime Mounting:**
+Because application cartridges are intentionally ignored by the PID 1 bootloader to preserve boot speed, your software (or the Lexicon Asset Indexer) should mount it dynamically exactly when needed:
+```bash
+# Create a mount point
+sudo mkdir -p /mnt/apps/my_app
+
+# Mount the cartridge as a read-only loop device
+sudo mount -t squashfs -o loop,ro /mnt/cartridge_storage/my_app.sqfs /mnt/apps/my_app
+```
+
+## Troubleshooting
+- **Network not starting:** Ensure you injected the `expansion-drivers.sqfs` cartridge at boot, as it contains the `iwd` and Realtek/Intel modules required for Wi-Fi.
+- **Boot hanging / No Menu:** The Kiosk PID 1 expects `/dev/tty1` to be active. If your bootloader (GRUB/systemd-boot) overrides the console to a serial port (e.g., `console=ttyS0`), the interactive logs will be routed to the serial port.

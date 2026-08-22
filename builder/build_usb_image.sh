@@ -44,13 +44,54 @@ MNT_ESP="/mnt/kiosk_build_esp"
 MNT_SOV="/mnt/kiosk_build_sov"
 MNT_CELL="/mnt/kiosk_build_cell"
 
+KERNEL_VER=$(uname -r)
+KERNEL_PATH="/boot/vmlinuz-$KERNEL_VER"
 echo "=== SOVEREIGN KIOSK OS — USB IMAGE BUILDER ==="
+
+BUILD_BASE=true
+BUILD_DRIVERS=true
+BUILD_PID1=true
+BUILD_IMAGE=true
+IS_RELEASE=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --release)
+      IS_RELEASE=true
+      shift
+      ;;
+    --core-only)
+      BUILD_DRIVERS=false
+      BUILD_PID1=false
+      BUILD_IMAGE=false
+      shift
+      ;;
+    --drivers-only)
+      BUILD_BASE=false
+      BUILD_PID1=false
+      BUILD_IMAGE=false
+      shift
+      ;;
+    --pid1-only)
+      BUILD_BASE=false
+      BUILD_DRIVERS=false
+      BUILD_IMAGE=false
+      shift
+      ;;
+    *)
+      echo "Argumento desconocido: $1"
+      exit 1
+      ;;
+  esac
+done
+
 echo "Kiosk dir  : $KIOSK_DIR"
 echo "Output dir : $OUTPUT_DIR"
 mkdir -p "$OUTPUT_DIR"
 
 # ─────────────────────────────────────────────
 #  STEP 1: Compilar Kiosk PID1 (PROPIO, no toca lexicon_core)
+if [ "$BUILD_PID1" = true ]; then
 # ─────────────────────────────────────────────
 echo ""
 echo "[1/8] Compilando Kiosk PID1 (OverlayFS integrado)..."
@@ -91,9 +132,7 @@ echo "[OK] Z2: $Z2_BIN"
 echo ""
 echo "[3/8] Construyendo Kiosk Initramfs..."
 INITRAMFS_WORK="/tmp/kiosk_initramfs_work"
-INITRAMFS_OUT="$OUTPUT_DIR/kiosk_initramfs.cpio.gz"
-KERNEL_VER=$(uname -r)
-KERNEL_PATH="/boot/vmlinuz-$KERNEL_VER"
+    INITRAMFS_OUT="$OUTPUT_DIR/kiosk_initramfs.cpio.gz"
 
 rm -rf "$INITRAMFS_WORK"
 mkdir -p "$INITRAMFS_WORK"/{proc,sys,dev,run,tmp,mnt,bin,sbin,usr/bin,usr/sbin,lib,etc}
@@ -119,7 +158,7 @@ if [ -f "/bin/busybox" ]; then
 fi
 
 # Módulos del kernel — incluir 'overlay' es CRÍTICO para OverlayFS
-for drv in nvme input hid usb video virtio block net fs/overlay i2c pinctrl mfd; do
+for drv in nvme input hid usb video virtio block net fs/overlay fs/squashfs i2c pinctrl mfd; do
     if [ -d "/lib/modules/$KERNEL_VER/kernel/drivers/$drv" ]; then
         mkdir -p "$INITRAMFS_WORK/lib/modules/$KERNEL_VER/kernel/drivers/$drv"
         cp -r "/lib/modules/$KERNEL_VER/kernel/drivers/$drv/." \
@@ -163,8 +202,15 @@ find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$INITRAMFS_OUT"
 cd -
 echo "[OK] Initramfs: $INITRAMFS_OUT"
 
+# Expose generic names for direct copying to NVMe without image creation
+cp "$KERNEL_PATH" "$OUTPUT_DIR/vmlinuz-kiosk"
+cp "$INITRAMFS_OUT" "$OUTPUT_DIR/initramfs-kiosk.img"
+
 # ─────────────────────────────────────────────
+fi
+
 #  STEP 4: Crear imagen de disco
+if [ "$BUILD_IMAGE" = true ]; then
 # ─────────────────────────────────────────────
 echo ""
 echo "[4/8] Creando imagen de disco ($IMG_SIZE_MB MB)..."
@@ -189,9 +235,12 @@ echo ""
 echo "[5/8] Formateando particiones..."
 mkfs.vfat -F32 -n "KIOSK_ESP"  "${LOOP_DEV}p1"
 mkfs.ext4 -F   -L "KIOSK_SOV"  "${LOOP_DEV}p2"
+
+sync
 # Disable metadata_csum on P3: not needed for read-only OverlayFS lower layer,
 # and avoids group descriptor checksum failures from large debootstrap writes.
 mkfs.ext4 -F   -L "KIOSK_CELL" -O ^metadata_csum,^64bit "${LOOP_DEV}p3"
+sync
 
 # ─────────────────────────────────────────────
 #  STEP 6: Instalar systemd-boot y Kernel en P1 (ESP)
@@ -245,6 +294,10 @@ EOF
 cp "$KERNEL_PATH" "$MNT_ESP/vmlinuz-kiosk"
 cp "$INITRAMFS_OUT" "$MNT_ESP/initramfs-kiosk.img"
 
+# Copiarlos también a la carpeta de build para poder usarlos en el "Escudo NVMe"
+cp "$KERNEL_PATH" "$OUTPUT_DIR/vmlinuz-kiosk"
+cp "$INITRAMFS_OUT" "$OUTPUT_DIR/initramfs-kiosk.img"
+
 PART3_UUID=$(blkid -s PARTUUID -o value "${LOOP_DEV}p3")
 cat > "$MNT_ESP/loader/entries/kiosk.conf" <<EOF
 title   Sovereign Kiosk OS
@@ -277,16 +330,24 @@ umount "$MNT_SOV"
 echo "[OK] P2 (Sovereign Root) listo."
 
 # ─────────────────────────────────────────────
-#  STEP 8: Poblar P3 — Kiosk Cell (Ubuntu mínimo + Chromium)
+fi
+
+#  STEP 8: Empaquetar efemerides.sqfs y copiar a P3 (Cartridge Storage)
+if [ "$BUILD_BASE" = true ]; then
 # ─────────────────────────────────────────────
 echo ""
-echo "[8/8] Construyendo Kiosk Cell en P3 vía debootstrap (puede tardar ~5-10 min)..."
-mkdir -p "$MNT_CELL"
-mount "${LOOP_DEV}p3" "$MNT_CELL"
+echo "[8/8] Construyendo efemerides.sqfs vía debootstrap (puede tardar ~5-10 min)..."
+CART_BUILD="/tmp/cartridge_build"
+rm -rf "$CART_BUILD"
+mkdir -p "$CART_BUILD"
 
 if ! command -v debootstrap &>/dev/null; then
     echo "Instalando debootstrap..."
     apt-get install -y debootstrap
+fi
+if ! command -v mksquashfs &>/dev/null; then
+    echo "Instalando squashfs-tools..."
+    apt-get install -y squashfs-tools
 fi
 
 # Desactivar set -e temporalmente para que los errores de apt no aborte el script
@@ -299,7 +360,7 @@ debootstrap \
     --variant=minbase \
     --arch=amd64 \
     --include=ca-certificates,wget,gnupg \
-    jammy "$MNT_CELL" http://archive.ubuntu.com/ubuntu/
+    jammy "$CART_BUILD" http://archive.ubuntu.com/ubuntu/
 DBOOT_RC=$?
 set -e
 
@@ -308,25 +369,25 @@ if [ $DBOOT_RC -ne 0 ]; then
     exit 1
 fi
 
-# Sentinel file
-touch "$MNT_CELL/.kiosk_efem_cell"
+# Sentinel file (PID1 just mounts sqfs, but we leave this inside the sqfs for manual checks)
+touch "$CART_BUILD/.kiosk_efem_cell"
 
-echo "[8/8] Provisionando Kiosk Cell (Chromium + Xvfb + Efemerides)..."
+echo "[8/8] Provisionando Cartucho (Chromium + Xvfb + Efemerides)..."
 
 # ── Copiar archivos del host ───────────────────────────────────────────────
-cp /etc/resolv.conf "$MNT_CELL/etc/resolv.conf"
-mkdir -p "$MNT_CELL/opt/lexicon"
+cp /etc/resolv.conf "$CART_BUILD/etc/resolv.conf"
+mkdir -p "$CART_BUILD/opt/lexicon"
 cp "$KIOSK_DIR/bridge/hardware_display_bridge.py" \
-   "$MNT_CELL/opt/lexicon/efemerides_host_daemon.py"
+   "$CART_BUILD/opt/lexicon/efemerides_host_daemon.py"
 # log_aggregator es opcional — no abortamos si no existe
 [ -f "$KIOSK_DIR/bridge/log_aggregator.py" ] && \
-    cp "$KIOSK_DIR/bridge/log_aggregator.py" "$MNT_CELL/opt/lexicon/lex_log_center.py"
+    cp "$KIOSK_DIR/bridge/log_aggregator.py" "$CART_BUILD/opt/lexicon/lex_log_center.py"
 # Chmod seguro — solo para archivos .py que existan
-find "$MNT_CELL/opt/lexicon/" -name "*.py" -exec chmod +x {} \;
+find "$CART_BUILD/opt/lexicon/" -name "*.py" -exec chmod +x {} \;
 
 # ── Openbox config ────────────────────────────────────────────────────────
-mkdir -p "$MNT_CELL/root/.config/openbox"
-cat > "$MNT_CELL/root/.config/openbox/rc.xml" <<'RCXML'
+mkdir -p "$CART_BUILD/root/.config/openbox"
+cat > "$CART_BUILD/root/.config/openbox/rc.xml" <<'RCXML'
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <applications>
@@ -353,7 +414,7 @@ cat > "$MNT_CELL/root/.config/openbox/rc.xml" <<'RCXML'
     </keybind>
     <keybind key="F3">
       <action name="Execute">
-        <command>/opt/lexicon/nav.sh "http://localhost:8080"</command>
+        <command>/opt/lexicon/nav.sh "file:///opt/lexicon/wasm_desktop/index.html"</command>
       </action>
     </keybind>
     <keybind key="F4">
@@ -361,9 +422,29 @@ cat > "$MNT_CELL/root/.config/openbox/rc.xml" <<'RCXML'
         <command>/opt/lexicon/nav.sh "file:///opt/lexicon/help.html"</command>
       </action>
     </keybind>
-    <keybind key="F12">
+    <keybind key="F9">
+      <action name="Execute">
+        <command>/opt/lexicon/nav.sh "file:///opt/lexicon/lexos_telemetry.html"</command>
+      </action>
+    </keybind>
+    <keybind key="End">
       <action name="Execute">
         <command>/opt/lexicon/reboot.sh</command>
+      </action>
+    </keybind>
+    <keybind key="F7">
+      <action name="Execute">
+        <command>xterm -bg '#0b0c10' -fg '#66fcf1' -geometry 200x25+0+0 -b 10 -title "ORQSH Console" -e "bash --rcfile /opt/lexicon/orqsh_profile"</command>
+      </action>
+    </keybind>
+    <keybind key="masculine">
+      <action name="Execute">
+        <command>xterm -bg '#0b0c10' -fg '#66fcf1' -geometry 200x25+0+0 -b 10 -title "ORQSH Console" -e "bash --rcfile /opt/lexicon/orqsh_profile"</command>
+      </action>
+    </keybind>
+    <keybind key="grave">
+      <action name="Execute">
+        <command>xterm -bg '#0b0c10' -fg '#66fcf1' -geometry 200x25+0+0 -b 10 -title "ORQSH Console" -e "bash --rcfile /opt/lexicon/orqsh_profile"</command>
       </action>
     </keybind>
   </keyboard>
@@ -371,58 +452,171 @@ cat > "$MNT_CELL/root/.config/openbox/rc.xml" <<'RCXML'
 RCXML
 
 # ── Script de Navegación Rápida (F-Keys) ──────────────────────────────────
-mkdir -p "$MNT_CELL/opt/lexicon"
-cat > "$MNT_CELL/opt/lexicon/nav.sh" <<'EOF'
+mkdir -p "$CART_BUILD/opt/lexicon"
+cat > "$CART_BUILD/opt/lexicon/nav.sh" <<'EOF'
 #!/bin/bash
 URL="$1"
 killall -9 chrome google-chrome 2>/dev/null || true
 rm -rf /root/.config/google-chrome/Default/Preferences 2>/dev/null || true
 google-chrome-stable --kiosk --no-sandbox --disable-dev-shm-usage \
-    --disable-gpu --disable-software-rasterizer \
+    --disable-gpu --disable-software-rasterizer --allow-file-access-from-files \
     "$URL" 2>/dev/null &
 EOF
-chmod +x "$MNT_CELL/opt/lexicon/nav.sh"
+chmod +x "$CART_BUILD/opt/lexicon/nav.sh"
 
 # ── Demonio de Telemetría ─────────────────────────────────────────────────
-mkdir -p "$MNT_CELL/opt/lexicon"
-cat > "$MNT_CELL/opt/lexicon/telemetry_daemon.sh" <<'EOF'
-#!/bin/bash
-OUTPUT="/tmp/telemetry.json"
-echo "{\"cpu\": \"0\", \"ram\": \"0\", \"uptime\": \"0:00\", \"net_rx\": \"0 KB/s\", \"net_tx\": \"0 KB/s\"}" > "$OUTPUT"
-PREV_RX=0
-PREV_TX=0
-while true; do
-    CPU_IDLE=$(top -bn1 | grep -i "^%Cpu" | sed -E 's/.*, *([0-9.]*) *id.*/\1/')
-    if [ -z "$CPU_IDLE" ]; then CPU_IDLE="100"; fi
-    CPU_USAGE=$(awk "BEGIN {print 100 - $CPU_IDLE}")
-    RAM_USED=$(free -m | awk '/Mem:/ {print $3}')
-    RAM_TOTAL=$(free -m | awk '/Mem:/ {print $2}')
-    RAM_STR="${RAM_USED}M / ${RAM_TOTAL}M"
-    UPTIME=$(awk '{print int($1/3600) ":" sprintf("%02d", int(($1%3600)/60)) ":" sprintf("%02d", int($1%60))}' /proc/uptime)
-    NET_INTERFACE=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $5; exit}')
-    if [ -z "$NET_INTERFACE" ]; then NET_INTERFACE=$(ls /sys/class/net | grep -v lo | head -n 1); fi
-    if [ -n "$NET_INTERFACE" ]; then
-        RX_BYTES=$(cat "/sys/class/net/$NET_INTERFACE/statistics/rx_bytes" 2>/dev/null || echo 0)
-        TX_BYTES=$(cat "/sys/class/net/$NET_INTERFACE/statistics/tx_bytes" 2>/dev/null || echo 0)
-        RX_DIFF=$((RX_BYTES - PREV_RX))
-        TX_DIFF=$((TX_BYTES - PREV_TX))
-        PREV_RX=$RX_BYTES
-        PREV_TX=$TX_BYTES
-        RX_KBS=$((RX_DIFF / 1024))
-        TX_KBS=$((TX_DIFF / 1024))
-    else
-        RX_KBS=0
-        TX_KBS=0
-    fi
-    echo "{\"cpu\": \"$CPU_USAGE\", \"ram\": \"$RAM_STR\", \"uptime\": \"$UPTIME\", \"net_rx\": \"${RX_KBS} KB/s\", \"net_tx\": \"${TX_KBS} KB/s\"}" > "$OUTPUT.tmp"
-    mv "$OUTPUT.tmp" "$OUTPUT"
-    sleep 1
-done
-EOF
-chmod +x "$MNT_CELL/opt/lexicon/telemetry_daemon.sh"
+mkdir -p "$CART_BUILD/opt/lexicon"
+cat > "$CART_BUILD/opt/lexicon/telemetry_daemon.py" <<'EOF'
+import os
+import time
+import json
+import subprocess
 
+OUTPUT = "/tmp/telemetry.json"
+TMP_OUT = "/tmp/telemetry.json.tmp"
+
+def get_cpu_and_iowait():
+    try:
+        with open("/proc/stat", "r") as f:
+            lines = f.readlines()
+        for line in lines:
+            if line.startswith("cpu "):
+                parts = line.split()
+                user = int(parts[1])
+                nice = int(parts[2])
+                system = int(parts[3])
+                idle = int(parts[4])
+                iowait = int(parts[5])
+                irq = int(parts[6])
+                softirq = int(parts[7])
+                
+                total = user + nice + system + idle + iowait + irq + softirq
+                idle_total = idle + iowait
+                return total, idle_total, iowait, total
+    except:
+        pass
+    return 0, 0, 0, 1
+
+def get_mem_info():
+    try:
+        mem = {}
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                parts = line.split()
+                mem[parts[0].replace(":", "")] = int(parts[1])
+        total = mem.get("MemTotal", 1) // 1024
+        available = mem.get("MemAvailable", 0) // 1024
+        used = total - available
+        cached = mem.get("Cached", 0) // 1024
+        return f"{used}M / {total}M", f"Act: {used}M | Cac: {cached}M"
+    except:
+        return "0M / 0M", "0M / 0M"
+
+def get_overlay_usage():
+    try:
+        st = os.statvfs('/')
+        total = (st.f_blocks * st.f_frsize) / (1024*1024)
+        free = (st.f_bavail * st.f_frsize) / (1024*1024)
+        used = total - free
+        percent = (used / total) * 100 if total > 0 else 0
+        return f"{used:.1f}M / {total:.1f}M", f"{percent:.1f}%"
+    except:
+        return "0M / 0M", "0%"
+
+def get_net_io(prev_rx, prev_tx):
+    try:
+        rx, tx = 0, 0
+        with open("/proc/net/dev", "r") as f:
+            for line in f:
+                if ":" in line and "lo:" not in line:
+                    parts = line.split(":")[1].split()
+                    rx += int(parts[0])
+                    tx += int(parts[8])
+        diff_rx = max(0, rx - prev_rx)
+        diff_tx = max(0, tx - prev_tx)
+        return f"{diff_rx // 1024} KB/s", f"{diff_tx // 1024} KB/s", rx, tx
+    except:
+        return "0 KB/s", "0 KB/s", prev_rx, prev_tx
+
+def get_top_procs():
+    try:
+        out = subprocess.check_output(["ps", "ax", "-o", "pid,user,%cpu,%mem,comm", "--sort=-%cpu"], text=True)
+        lines = out.strip().split("\n")[1:11] # Top 10
+        procs = []
+        for line in lines:
+            parts = line.split(None, 4)
+            if len(parts) == 5:
+                procs.append({"pid": parts[0], "user": parts[1], "cpu": parts[2], "mem": parts[3], "cmd": parts[4]})
+        return procs
+    except:
+        return []
+
+def get_uptime():
+    try:
+        with open("/proc/uptime", "r") as f:
+            uptime = float(f.read().split()[0])
+            h = int(uptime // 3600)
+            m = int((uptime % 3600) // 60)
+            s = int(uptime % 60)
+            return f"{h}:{m:02d}:{s:02d}"
+    except:
+        return "0:00:00"
+
+prev_cpu_total, prev_cpu_idle = 0, 0
+prev_rx, prev_tx = 0, 0
+
+while True:
+    total, idle, iowait, io_total = get_cpu_and_iowait()
+    diff_total = total - prev_cpu_total
+    diff_idle = idle - prev_cpu_idle
+    cpu_usage = 100.0 * (1.0 - (diff_idle / diff_total)) if diff_total > 0 else 0.0
+    prev_cpu_total, prev_cpu_idle = total, idle
+    
+    iowait_pct = (iowait / io_total) * 100.0 if io_total > 0 else 0.0
+    
+    ram_str, ram_detail = get_mem_info()
+    fs_str, fs_pct = get_overlay_usage()
+    net_rx, net_tx, prev_rx, prev_tx = get_net_io(prev_rx, prev_tx)
+    procs = get_top_procs()
+    uptime = get_uptime()
+    
+    data = {
+        "cpu": f"{cpu_usage:.1f}",
+        "iowait": f"{iowait_pct:.1f}",
+        "ram": ram_str,
+        "ram_detail": ram_detail,
+        "fs": fs_str,
+        "fs_pct": fs_pct,
+        "net_rx": net_rx,
+        "net_tx": net_tx,
+        "uptime": uptime,
+        "procs": procs
+    }
+    
+    with open(TMP_OUT, "w") as f:
+        json.dump(data, f)
+    os.rename(TMP_OUT, OUTPUT)
+    
+    time.sleep(1)
+EOF
+chmod +x "$CART_BUILD/opt/lexicon/telemetry_daemon.py"
+# ── Console Cartridge (ORQSH) ─────────────────────────────────────────────
+cat > "$CART_BUILD/opt/lexicon/orqsh_profile" <<'EOF'
+# Source standard bashrc if exists
+[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+# Custom LexOS ORQSH Prompt
+export PS1='\[\e[36;1m\]orqsh\[\e[0m\]@\[\e[32;1m\]lexos-kiosk\[\e[0m\] \w > '
+alias ll='ls -la'
+alias htop='top'
+clear
+echo -e "\e[36;1m========================================\e[0m"
+echo -e "\e[36;1m    ORQSH CONSOLE (RING 3 ISOLATED)     \e[0m"
+echo -e "\e[36;1m========================================\e[0m"
+echo "Type 'exit' or press F1 to close."
+EOF
+chmod +x "$CART_BUILD/opt/lexicon/orqsh_profile"
 # ── Dashboard HTML ────────────────────────────────────────────────────────
-cat > "$MNT_CELL/opt/lexicon/lexos_dashboard.html" <<'DASHBOARD_HTML'
+cat > "$CART_BUILD/opt/lexicon/lexos_dashboard.html" <<'DASHBOARD_HTML'
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -504,15 +698,16 @@ cat > "$MNT_CELL/opt/lexicon/lexos_dashboard.html" <<'DASHBOARD_HTML'
     <div class="menu">
         <button onclick="window.open('file:///opt/lexicon/help.html', '_self')">[F4] OPERATIONAL MANUAL</button>
         <div class="row">
+            <button onclick="window.open('file:///opt/lexicon/lexos_telemetry.html', '_self')" style="border-color: #f2a900; color: #f2a900;">[F9] SYSTEM TELEMETRY</button>
             <button onclick="window.open('https://google.com', '_self')">[F2] NET TEST</button>
-            <button onclick="alert('Cartridge Implementation Pending')" >[F3] APP CARTRIDGE</button>
-            <button class="danger" onclick="alert('Please press F12 on your physical keyboard to safely reboot the hardware.');">[F12] REBOOT</button>
+            <button onclick="window.open('file:///opt/lexicon/wasm_desktop/index.html', '_self')" >[F3] APP CARTRIDGE</button>
+            <button class="danger" onclick="alert('Please press END on your physical keyboard to safely reboot the hardware.');">[END] REBOOT</button>
         </div>
     </div>
 
     <script>
         function updateTelemetry() {
-            fetch('file:///tmp/telemetry.json?t=' + Date.now(), {cache: "no-store"})
+            fetch('file:///tmp/telemetry.json', {cache: "no-store"})
                 .then(res => res.json())
                 .then(data => {
                     document.getElementById('val-cpu').innerText = data.cpu + '%';
@@ -528,8 +723,115 @@ cat > "$MNT_CELL/opt/lexicon/lexos_dashboard.html" <<'DASHBOARD_HTML'
 </html>
 DASHBOARD_HTML
 
-# ── Documentacion de Ayuda (Help) ─────────────────────────────────────────
-cat > "$MNT_CELL/opt/lexicon/help.html" <<'HELP_HTML'
+# ── Telemetry Cartridge HTML ──────────────────────────────────────────────
+cat > "$CART_BUILD/opt/lexicon/lexos_telemetry.html" <<'TELEMETRY_HTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LexOS Telemetry Cartridge</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0b0c10; color: #66fcf1; font-family: 'Courier New', Courier, monospace; height: 100vh; overflow: hidden; display: flex; flex-direction: column; padding: 20px; }
+        .header { display: flex; justify-content: space-between; border-bottom: 2px solid #45a29e; padding-bottom: 10px; margin-bottom: 20px; }
+        .header h1 { font-size: 1.5em; letter-spacing: 2px; text-transform: uppercase; }
+        .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 15px; margin-bottom: 20px; }
+        .card { background: rgba(31, 40, 51, 0.7); border: 1px solid #45a29e; padding: 15px; text-align: center; border-radius: 4px; box-shadow: inset 0 0 10px rgba(102, 252, 241, 0.05); }
+        .card .label { font-size: 0.7em; color: #c5c6c7; text-transform: uppercase; margin-bottom: 10px; display: block; }
+        .card .value { font-size: 1.2em; font-weight: bold; }
+        .card .sub { font-size: 0.7em; color: #45a29e; margin-top: 5px; }
+        .table-container { flex-grow: 1; background: rgba(31, 40, 51, 0.5); border: 1px solid #1f2833; overflow-y: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+        th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #1f2833; }
+        th { background: #1f2833; color: #c5c6c7; text-transform: uppercase; letter-spacing: 1px; position: sticky; top: 0; }
+        tr:nth-child(even) { background: rgba(0, 0, 0, 0.2); }
+        .footer { margin-top: 15px; text-align: right; font-size: 0.8em; color: #c5c6c7; }
+        .warn { color: #f2a900; }
+        .crit { color: #d9534f; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>[SYS.TELEMETRY] // LEXICON_OS</h1>
+        <div id="uptime">UPTIME: 0:00:00</div>
+    </div>
+    
+    <div class="grid">
+        <div class="card"><span class="label">CPU USAGE</span><span class="value" id="val-cpu">0.0%</span><div class="sub" id="val-iowait">I/O Wait: 0.0%</div></div>
+        <div class="card"><span class="label">RAM (Mem)</span><span class="value" id="val-ram">0M / 0M</span><div class="sub" id="val-ram-det">-</div></div>
+        <div class="card"><span class="label">OverlayFS (RAM Disk)</span><span class="value" id="val-fs">0M / 0M</span><div class="sub" id="val-fs-pct">0.0%</div></div>
+        <div class="card"><span class="label">NET RX (Down)</span><span class="value" id="val-rx">0 KB/s</span><div class="sub">Local IF</div></div>
+        <div class="card"><span class="label">NET TX (Up)</span><span class="value" id="val-tx">0 KB/s</span><div class="sub">Local IF</div></div>
+    </div>
+
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    <th>PID</th>
+                    <th>USER</th>
+                    <th>CPU%</th>
+                    <th>MEM%</th>
+                    <th>COMMAND</th>
+                </tr>
+            </thead>
+            <tbody id="proc-body">
+            </tbody>
+        </table>
+    </div>
+
+    <div class="footer">
+        PRESS [F1] OR [ESC] TO RETURN TO DASHBOARD
+    </div>
+
+    <script>
+        function updateTelemetry() {
+            fetch('file:///tmp/telemetry.json', {cache: "no-store"})
+                .then(res => res.json())
+                .then(data => {
+                    document.getElementById('val-cpu').innerText = data.cpu + '%';
+                    let io_wait = parseFloat(data.iowait);
+                    let io_el = document.getElementById('val-iowait');
+                    io_el.innerText = 'I/O Wait: ' + data.iowait + '%';
+                    if (io_wait > 5.0) io_el.className = 'sub warn';
+                    if (io_wait > 15.0) io_el.className = 'sub crit';
+                    else io_el.className = 'sub';
+
+                    document.getElementById('val-ram').innerText = data.ram;
+                    document.getElementById('val-ram-det').innerText = data.ram_detail;
+                    
+                    document.getElementById('val-fs').innerText = data.fs;
+                    let fs_pct = parseFloat(data.fs_pct);
+                    let fs_el = document.getElementById('val-fs-pct');
+                    fs_el.innerText = data.fs_pct;
+                    if (fs_pct > 80.0) fs_el.className = 'sub warn';
+                    if (fs_pct > 95.0) fs_el.className = 'sub crit';
+                    else fs_el.className = 'sub';
+
+                    document.getElementById('val-rx').innerText = data.net_rx;
+                    document.getElementById('val-tx').innerText = data.net_tx;
+                    document.getElementById('uptime').innerText = 'UPTIME: ' + data.uptime;
+
+                    let tbody = document.getElementById('proc-body');
+                    tbody.innerHTML = '';
+                    if (data.procs) {
+                        data.procs.forEach(p => {
+                            let tr = document.createElement('tr');
+                            tr.innerHTML = `<td>${p.pid}</td><td>${p.user}</td><td>${p.cpu}</td><td>${p.mem}</td><td>${p.cmd}</td>`;
+                            tbody.appendChild(tr);
+                        });
+                    }
+                })
+                .catch(err => console.log("Telemetry waiting..."));
+        }
+        setInterval(updateTelemetry, 1000);
+        updateTelemetry();
+    </script>
+</body>
+</html>
+TELEMETRY_HTML
+cat > "$CART_BUILD/opt/lexicon/help.html" <<'HELP_HTML'
 <!DOCTYPE html>
 <html>
 <head>
@@ -554,11 +856,13 @@ cat > "$MNT_CELL/opt/lexicon/help.html" <<'HELP_HTML'
         </p>
         <h2>Physical Control Panel</h2>
         <div class="control-grid">
-            <div class="key">F1 / ESC</div><div class="desc">Return to the main <b>Dashboard / Telemetry</b> screen.</div>
+            <div class="key">~ (Tilde)</div><div class="desc"><b>ORQSH Console</b>: Drops down the Ring 3 terminal for sysadmin access.</div>
+            <div class="key">F1 / ESC</div><div class="desc">Return to the main <b>Dashboard</b> screen.</div>
             <div class="key">F2</div><div class="desc"><b>Network Test</b>: Opens an external browser to validate DHCP injection and connectivity.</div>
             <div class="key">F3</div><div class="desc"><b>Active Cartridge</b>: Launches the viewer or main interface for the Kiosk payload.</div>
             <div class="key">F4</div><div class="desc"><b>Help</b>: Displays this informational screen.</div>
-            <div class="key">F12</div><div class="desc"><b>Hard Reboot</b>: Restarts the machine via Kernel SysRq.</div>
+            <div class="key">F9</div><div class="desc"><b>System Telemetry</b>: Displays the advanced diagnostic panel and top processes.</div>
+            <div class="key">END</div><div class="desc"><b>Hard Reboot</b>: Restarts the machine via Kernel SysRq.</div>
         </div>
         <div class="brand">Licensed under GPLv3 &bull; Designed by LEX OS &bull; Created by Tomás &bull; 2026</div>
     </div>
@@ -570,7 +874,7 @@ echo "[OK] Archivos HTML generados en P3."
 
 # ── Configurar fuentes del sistema en chroot ──────────────────────────────
 # Ubuntu jammy sources.list completo
-chroot "$MNT_CELL" sh -c 'cat > /etc/apt/sources.list << EOF
+chroot "$CART_BUILD" sh -c 'cat > /etc/apt/sources.list << EOF
 deb http://archive.ubuntu.com/ubuntu/ jammy main restricted universe multiverse
 deb http://archive.ubuntu.com/ubuntu/ jammy-updates main restricted universe multiverse
 deb http://security.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse
@@ -580,24 +884,24 @@ EOF'
 echo "[8/8] Configurando repositorio Google Chrome..."
 wget -qO /tmp/chrome_signing_key.pub https://dl.google.com/linux/linux_signing_key.pub
 # Convertir a formato binario y copiar al keyring del chroot
-gpg --dearmor < /tmp/chrome_signing_key.pub > "$MNT_CELL/usr/share/keyrings/google-chrome.gpg"
-chroot "$MNT_CELL" sh -c 'echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
+gpg --dearmor < /tmp/chrome_signing_key.pub > "$CART_BUILD/usr/share/keyrings/google-chrome.gpg"
+chroot "$CART_BUILD" sh -c 'echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
     > /etc/apt/sources.list.d/google-chrome.list'
 
 # ── Instalar paquetes ─────────────────────────────────────────────────────
 echo "[8/8] Actualizando índice apt en chroot..."
-chroot "$MNT_CELL" apt-get update -qq
+chroot "$CART_BUILD" apt-get update -qq
 
 echo "[8/8] Instalando Xvfb, Openbox, Google Chrome..."
 set +e
-chroot "$MNT_CELL" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    xvfb x11vnc \
+chroot "$CART_BUILD" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    xvfb x11vnc xterm \
     xorg xserver-xorg-video-fbdev xserver-xorg-input-libinput \
-    python3-pip python3-xlib \
+    python3-pip python3-xlib procps \
     openbox dbus-x11 \
     libglib2.0-bin libasound2 \
     libxtst6 libxi6 \
-    isc-dhcp-client \
+    isc-dhcp-client iwd \
     google-chrome-stable \
     2>&1 | grep -v "^Ign\|^Get\|^Fetched\|^Reading\|^Building\|^Hit" | tail -20
 APT_RC=$?
@@ -608,22 +912,22 @@ if [ $APT_RC -ne 0 ]; then
 fi
 
 # pip mss — opcional
-chroot "$MNT_CELL" pip3 install --quiet mss 2>/dev/null || \
+chroot "$CART_BUILD" pip3 install --quiet mss 2>/dev/null || \
     echo "[WARN] pip3 install mss falló. El daemon capturará pero puede degradar."
 
 # ── Scripts Principales de Kiosk ──────────────────────────────────────────
 
-mkdir -p "$MNT_CELL/opt/lexicon"
-cat > "$MNT_CELL/opt/lexicon/reboot.sh" <<'REBOOT_SH'
+mkdir -p "$CART_BUILD/opt/lexicon"
+cat > "$CART_BUILD/opt/lexicon/reboot.sh" <<'REBOOT_SH'
 #!/bin/bash
 echo "[CELDA] Iniciando Hard Reboot..." > /tmp/reboot.log
 sync
 echo 1 > /proc/sys/kernel/sysrq
 echo b > /proc/sysrq-trigger
 REBOOT_SH
-chmod +x "$MNT_CELL/opt/lexicon/reboot.sh"
+chmod +x "$CART_BUILD/opt/lexicon/reboot.sh"
 
-cat > "$MNT_CELL/opt/lexicon/start_efem_cell.sh" <<'CELL_SCRIPT'
+cat > "$CART_BUILD/opt/lexicon/start_efem_cell.sh" <<'CELL_SCRIPT'
 #!/bin/bash
 # Use a named pipe (FIFO) to log to both ttyS0 (console) AND efem_cell.log.
 # We avoid process substitution exec > >(tee...) because /dev/fd is not
@@ -652,21 +956,48 @@ echo "[CELDA] PATH=$PATH"
 
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 
+# --- HARDWARE EXPANSION INJECTION ---
+echo "[CELDA] Escaneando e inyectando drivers de la Capa de Expansión..." > /tmp/hw_expansion.log
+for m in $(cat /sys/bus/*/devices/*/modalias 2>/dev/null); do 
+    /sbin/modprobe "$m" 2>>/tmp/hw_expansion.log || true
+done
+echo "[CELDA] Inyección de hardware finalizada." >> /tmp/hw_expansion.log
+# ------------------------------------
+
 # --- NETWORK INITIALIZATION ---
 echo "[CELDA] Inicializando red física..." > /tmp/dhclient.log
+rm -f /etc/resolv.conf # Eliminar symlink de systemd-resolved muerto
+echo "nameserver 8.8.8.8" > /etc/resolv.conf # Fallback
 mkdir -p /run/dhcp
 ip link set lo up 2>>/tmp/dhclient.log || true
-# Encontramos la placa física (puede ser eth0 o enp*s*)
+
+# Encontramos la placa Ethernet (eth0 o enp*s*)
 ETH_IFACE=$(ls /sys/class/net | grep -E "^eth|^enp" | head -n 1)
 if [ -n "$ETH_IFACE" ]; then
-    echo "[CELDA] Placa detectada: $ETH_IFACE. Levantando..." >> /tmp/dhclient.log
+    echo "[CELDA] Placa Ethernet detectada: $ETH_IFACE. Levantando..." >> /tmp/dhclient.log
     ip link set "$ETH_IFACE" up 2>>/tmp/dhclient.log || true
-    sleep 1
-    echo "[CELDA] Solicitando IP por DHCP..." >> /tmp/dhclient.log
+    sleep 3 # Darle tiempo al firmware para cargar y al link a levantar
+    echo "[CELDA] Solicitando IP por DHCP (Ethernet)..." >> /tmp/dhclient.log
     dhclient "$ETH_IFACE" -nw -v >> /tmp/dhclient.log 2>&1 || true
-    echo "[CELDA] DHCP ejecutado en background." >> /tmp/dhclient.log
+    echo "[CELDA] DHCP Ethernet ejecutado en background." >> /tmp/dhclient.log
 else
-    echo "[CELDA] WARN: No se detectó placa ethernet." >> /tmp/dhclient.log
+    echo "[CELDA] WARN: No se detectó placa Ethernet." >> /tmp/dhclient.log
+fi
+
+# Soporte para Wi-Fi usando iwd (ligero, sin NetworkManager)
+WLAN_IFACE=$(ls /sys/class/net | grep -E "^wl" | head -n 1)
+if [ -n "$WLAN_IFACE" ]; then
+    echo "[CELDA] Placa Wi-Fi detectada: $WLAN_IFACE. Lanzando iwd..." >> /tmp/dhclient.log
+    mkdir -p /var/lib/iwd
+    # Lanzar el demonio iwd en background
+    /usr/libexec/iwd &
+    sleep 2
+    ip link set "$WLAN_IFACE" up 2>>/tmp/dhclient.log || true
+    echo "[CELDA] Solicitando IP por DHCP (Wi-Fi)..." >> /tmp/dhclient.log
+    dhclient "$WLAN_IFACE" -nw -v >> /tmp/dhclient.log 2>&1 || true
+    echo "[CELDA] DHCP Wi-Fi ejecutado en background." >> /tmp/dhclient.log
+else
+    echo "[CELDA] WARN: No se detectó placa Wi-Fi." >> /tmp/dhclient.log
 fi
 # ------------------------------
 
@@ -706,14 +1037,14 @@ else
         +extension GLX +extension RANDR +extension XTEST \
         +render -dpi 96 &
 fi
-XVFB_PID=$!
+X_PID=$!
 sleep 1.5
 
-if ! kill -0 $XVFB_PID 2>/dev/null; then
-    echo "[CELDA] ERROR: Xvfb falló al arrancar."
+if ! kill -0 $X_PID 2>/dev/null; then
+    echo "[CELDA] ERROR: Servidor X falló al arrancar."
     exit 1
 fi
-echo "[CELDA] Xvfb OK (PID=$XVFB_PID)"
+echo "[CELDA] Servidor X OK (PID=$X_PID)"
 
 # Servidor VNC sin contraseña en puerto 5900 para debug
 # El test_kiosk_image.sh ya hace hostfwd tcp::5900-:5900
@@ -726,7 +1057,7 @@ dbus-daemon --system --fork 2>/dev/null || true
 sleep 0.5
 
 echo "[CELDA] Iniciando Demonio de Telemetría..."
-/opt/lexicon/telemetry_daemon.sh &
+python3 /opt/lexicon/telemetry_daemon.py &
 
 openbox &
 sleep 0.5
@@ -750,15 +1081,14 @@ google-chrome-stable \
     --no-first-run \
     --disable-setuid-sandbox \
     --disable-dev-shm-usage \
-    --disable-gpu-sandbox \
-    --use-gl=angle \
-    --use-angle=swiftshader \
-    --ignore-gpu-blocklist \
+    --disable-gpu \
+    --disable-software-rasterizer \
+    --password-store=basic \
     --allow-file-access-from-files \
     --user-data-dir=/tmp/chrome_session \
     --disk-cache-dir=/dev/shm/chrome_cache \
     --disk-cache-size=67108864 \
-    --app="file:///opt/lexicon/lexos_dashboard.html" &
+    "file:///opt/lexicon/lexos_dashboard.html" &
 
 # ─────────────────────────────────────────────────────────────────────────────
 # [DEPLOYMENT CONFIGURATION]
@@ -774,20 +1104,90 @@ echo "[CELDA] Chrome PID=$CHROME_PID"
 echo "[CELDA] Arrancando Efemerides Host Daemon..."
 exec python3 /opt/lexicon/efemerides_host_daemon.py ${EFEM_W} ${EFEM_H}
 CELL_SCRIPT
-chmod +x "$MNT_CELL/opt/lexicon/start_efem_cell.sh"
+chmod +x "$CART_BUILD/opt/lexicon/start_efem_cell.sh"
 
 echo "[OK] start_efem_cell.sh instalado en la celda."
 
 # ── Limpieza final ────────────────────────────────────────────────────────
 # Limpiar caches de apt para reducir tamaño de imagen
-chroot "$MNT_CELL" apt-get clean 2>/dev/null || true
-rm -f "$MNT_CELL/etc/resolv.conf"  # No queremos DNS del host en la imagen final
+chroot "$CART_BUILD" apt-get clean 2>/dev/null || true
+rm -f "$CART_BUILD/etc/resolv.conf"  # No queremos DNS del host en la imagen final
 
+fi
+
+if [ "$BUILD_BASE" = true ]; then
+echo "[8/8] Empaquetando efemerides.sqfs (compresión XZ)..."
+rm -f "$OUTPUT_DIR/efemerides.sqfs"
+mksquashfs "$CART_BUILD" "$OUTPUT_DIR/efemerides.sqfs" -comp xz -b 1M -noappend
+
+fi
+
+if [ "$BUILD_DRIVERS" = true ]; then
+echo "[8/8] Generando Cartucho de Expansión de Hardware (expansion-drivers.sqfs)..."
+rm -f "$OUTPUT_DIR/expansion-drivers.sqfs"
+DRV_BUILD="$OUTPUT_DIR/kiosk_drivers_build"
+rm -rf "$DRV_BUILD"
+# OverlayFS will replace a symlink with a directory if the upper layer has a directory.
+# Since efemerides.sqfs (Ubuntu) uses usrmerge (/lib -> /usr/lib), we MUST place these in usr/lib
+# Otherwise, /lib becomes a real directory and we lose access to ALL libraries (libc, etc) in /usr/lib!
+mkdir -p "$DRV_BUILD/usr/lib/modules/$KERNEL_VER"
+mkdir -p "$DRV_BUILD/usr/lib/firmware"
+echo "  -> Copiando TODOS los módulos del kernel ($KERNEL_VER)..."
+cp -a "/lib/modules/$KERNEL_VER/." "$DRV_BUILD/usr/lib/modules/$KERNEL_VER/"
+echo "  -> Copiando TODOS los firmwares..."
+cp -a "/lib/firmware/." "$DRV_BUILD/usr/lib/firmware/"
+echo "  -> Empaquetando expansion-drivers.sqfs (puede tardar unos minutos)..."
+mksquashfs "$DRV_BUILD" "$OUTPUT_DIR/expansion-drivers.sqfs" -comp xz -b 1M -noappend
+rm -rf "$DRV_BUILD"
+echo "[OK] Cartucho de expansión de hardware generado."
+fi
+
+if [ -d "$KIOSK_DIR/builder/wasm_desktop_cartridge" ]; then
+    echo "[8/8] Empaquetando Cartucho WASM Desktop (wasm_desktop.sqfs)..."
+    rm -f "$OUTPUT_DIR/wasm_desktop.sqfs"
+    mksquashfs "$KIOSK_DIR/builder/wasm_desktop_cartridge" "$OUTPUT_DIR/wasm_desktop.sqfs" -comp zstd -noappend
+fi
+
+if [ "$BUILD_IMAGE" = true ]; then
+echo "[8/8] Copiando Cartuchos a Cartridge Storage (P3)..."
+mkdir -p "$MNT_CELL"
+mount "${LOOP_DEV}p3" "$MNT_CELL"
+
+if [ ! -f "$OUTPUT_DIR/efemerides.sqfs" ] || [ ! -s "$OUTPUT_DIR/efemerides.sqfs" ]; then
+    echo "[ERROR] efemerides.sqfs no existe o está vacío en $OUTPUT_DIR. Abortando copia."
+    exit 1
+fi
+
+cp "$OUTPUT_DIR/efemerides.sqfs" "$MNT_CELL/efemerides.sqfs"
+if [ -f "$OUTPUT_DIR/expansion-drivers.sqfs" ]; then
+    cp "$OUTPUT_DIR/expansion-drivers.sqfs" "$MNT_CELL/expansion-drivers.sqfs"
+fi
+if [ -f "$OUTPUT_DIR/wasm_desktop.sqfs" ]; then
+    if [ "$IS_RELEASE" = true ]; then
+        echo "  -> Saltando wasm_desktop.sqfs (--release activado)"
+    else
+        cp "$OUTPUT_DIR/wasm_desktop.sqfs" "$MNT_CELL/wasm_desktop.sqfs"
+    fi
+fi
+
+
+# Unmount everything before checking filesystems
 sync
-umount "$MNT_CELL"
+umount "$MNT_ESP" 2>/dev/null || true
+umount "$MNT_SOV" 2>/dev/null || true
+umount "$MNT_CELL" 2>/dev/null || true
 
-# Validate P3 filesystem integrity before releasing the image
-echo "[8/8] Validando integridad del filesystem P3 (e2fsck)..."
+# Validate filesystems integrity before releasing the image
+echo "[8/8] Validando integridad del filesystem P2 (Sovereign Root)..."
+if e2fsck -fn "${LOOP_DEV}p2" 2>&1 | tail -5; then
+    echo "[OK] P2 filesystem OK."
+else
+    echo "[ERROR] P2 tiene errores de filesystem — la imagen está corrupta."
+    losetup -d "${LOOP_DEV}"
+    exit 1
+fi
+
+echo "[8/8] Validando integridad del filesystem P3 (Cartridge Storage)..."
 if e2fsck -fn "${LOOP_DEV}p3" 2>&1 | tail -5; then
     echo "[OK] P3 filesystem OK."
 else
@@ -815,3 +1215,4 @@ echo "  Probar en QEMU:"
 echo "    sudo bash $KIOSK_DIR/builder/test_kiosk_image.sh"
 echo ""
 
+fi
