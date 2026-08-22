@@ -2,19 +2,19 @@
 
 A highly modular, bare-metal kiosk operating system built on a custom OverlayFS architecture. 
 
-Sovereign Kiosk OS is designed to be lightweight, hardware-agnostic, and lightning fast. It separates the core OS (the Kiosk Cell) from hardware drivers, allowing the system to boot universally while injecting necessary hardware support dynamically at boot time via "Cartridges" (`.sqfs` files).
+Sovereign Kiosk OS is designed to be lightweight and compatible with a wide range of generic hardware. It separates the core OS (the Kiosk Cell) from hardware drivers, allowing the system to boot while injecting necessary hardware support dynamically at boot time via "Cartridges" (`.sqfs` files).
 
 ## Architecture: The Cartridge System
 
 Unlike traditional monolithic Linux distributions, LexOS Kiosk uses a layered OverlayFS architecture:
-- **`efemerides.sqfs` (CORE):** The immutable base operating system. It contains the bare minimum to boot and run the Kiosk GUI (Chromium, basic X11/Openbox). It is completely hardware-agnostic.
+- **`efemerides.sqfs` (CORE):** The immutable base operating system. It contains the bare minimum to boot and run the Kiosk GUI (Chromium, basic X11/Openbox).
 - **Hardware Cartridges (e.g. `expansion-drivers.sqfs`):** Optional SquashFS containers that hold specific kernel modules and firmware (Wi-Fi, Bluetooth, proprietary GPU drivers). 
 
 At boot time, our custom Rust-based `PID 1` orchestrator scans the storage partition. However, it **strictly autoloads** only the core hardware modules (like `expansion-drivers.sqfs`) into the `lowerdir` of the OS stack. 
 
-All other application cartridges (like `bunker.sqfs` or `demoscene.sqfs`) are intentionally left unmounted during boot. They remain safely inside the storage partition (`/mnt/cartridge_storage/`) so that the Kiosk Cell (or Lexicon Asset Indexer) can discover and mount them dynamically at runtime, *exactly when you open the app*.
+All other application cartridges (like `my_app.sqfs`) are intentionally left unmounted during boot. They remain safely inside the storage partition (`/mnt/cartridge_storage/`) so that the Kiosk Cell can discover and mount them dynamically at runtime, *exactly when you open the app*.
 
-This dual-tier system ensures that the core OS remains pristine, boot times remain lightning fast, and hardware drivers never pollute the base image, while keeping user applications completely modular.
+This dual-tier system ensures that the core OS remains pristine, boot times remain efficient, and hardware drivers never pollute the base image, while keeping user applications completely modular.
 
 ---
 

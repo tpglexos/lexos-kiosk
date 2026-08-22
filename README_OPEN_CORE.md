@@ -1,8 +1,8 @@
 # LexOS Kiosk - Open Core Edition
 
-Welcome to **LexOS Kiosk**, a sovereign, hardware-accelerated Linux environment designed to run WebAssembly and cognitive workloads in a secure, bare-metal container.
+Welcome to **LexOS Kiosk**, a highly modular, hardware-accelerated Linux environment designed to run custom workloads in a secure, bare-metal container.
 
-LexOS uses an **"Open Core"** architecture: the base operating system, hardware drivers, and the Chromium-based telemetry dashboard are fully open. However, the system is designed to load modular **Cartridges** (`.sqfs` files) at runtime, allowing you to inject your own proprietary engines, AI models, or rendering pipelines without altering the base system.
+LexOS uses an **"Open Core"** architecture: the base operating system, hardware drivers, and the Chromium-based dashboard are fully open. However, the system is designed to load modular **Cartridges** (`.sqfs` files) at runtime, allowing you to inject your own proprietary applications, engines or rendering pipelines without altering the base system.
 
 ## 🚀 Installation (Baremetal)
 
